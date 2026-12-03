@@ -1109,3 +1109,20 @@ python -m pip install -r requirements.txt
 如果服务器只上传了代码且没有 `.git`，重新上传源码、`configs/`、`segformer_baseline/`、`requirements.txt` 和 README，保留已有 dataset/outputs。更新正在训练的代码应在该进程结束或停止后进行，避免下一次启动 worker 时导入不同版本。
 
 实验结果可从系统盘保存到私有镜像；Git 忽略不影响镜像内容。论文记录应包括代码提交、依赖版本、数据指纹、输入波段、预训练来源、训练设置和随机种子。一次运行只能给出一个 seed 的结果；后续需要按论文实验设计汇总多个 seed。
+
+## 整景 GeoTIFF 滑窗预测
+
+输入一张原始 B/G/R/NIR 四波段 TIFF，输出同宽高的马尾藻掩膜。读取检查点保存的波段索引、归一化统计量和输入放大倍率。整景预测单独安装 Rasterio，使用平时运行训练与预测的同一个 Python 环境。
+
+```bash
+cd /root/segformer
+python -m pip install --only-binary=:all: -r /root/segformer/requirements-mosaic.txt
+
+python /root/segformer/predict_mosaic.py \
+  --checkpoint /root/segformer/outputs/gf16m_decoder_freqfusion_lovasz_scale2_s42/checkpoints/best.pt \
+  --input /root/segformer/data/gf_scene.tif \
+  --output /root/segformer/outputs/gf_scene_mask.tif \
+  --save-probabilities
+```
+
+默认窗口为 `256×256`，步长 `192`，重叠 `64` 像元。窗口中心权重更高，先融合前景概率再按 `0.5` 阈值分类。可用 `--stride 128` 增大重叠，通过 `--batch-size` 调整每批窗口数。脚本分窗读取，逐条带写出。掩膜为 `0=背景、255=马尾藻、127=无数据`，概率图文件名附加 `_probability`。输出继承原图的空间参考和像元网格。若原图没有空间参考，输出保留像元网格。已有输出请使用新的文件名。

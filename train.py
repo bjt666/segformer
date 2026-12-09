@@ -19,7 +19,7 @@ from segformer_baseline.checkpoint import (
 )
 from segformer_baseline.config import (
     DEFAULTS, SPECTRAL_REFINEMENT_MODES, TRAINING_LOSSES, add_pyramid_arguments, decoder_options,
-    default_config, read_config, save_config, validate_config,
+    default_config, pyramid_strides, read_config, save_config, validate_config,
 )
 from segformer_baseline.contrastive import HardAlgaeContrastiveLoss
 from segformer_baseline.dataset import PairedTiffDataset, build_manifest, compute_train_stats
@@ -103,8 +103,12 @@ def prepare_config(args: argparse.Namespace, checkpoint: dict | None) -> dict:
             variant = "decoder-" + "-".join(decoder_options(config))
         if config["native_scale_selection"]:
             variant += "-native-scale"
+        if config["dense_encoder"]:
+            variant += "-dense"
         if config["occupancy_transfer"]:
             variant += f"-occupancy-{config['occupancy_gate_cues']}"
+            if config["occupancy_pooling"] != "legacy":
+                variant += f"-{config['occupancy_pooling']}-pool"
         if config["freqfusion"]:
             variant = "freqfusion" if variant == "baseline" else f"{variant}-freqfusion"
         if config["spectral_refinement"] != "off":
@@ -167,7 +171,8 @@ def main() -> None:
     scale_radii = tuple(config["native_scale_radii"]) if (
         config["native_scale_selection"] and config["native_scale_weight"] > 0
     ) else ()
-    train_set = PairedTiffDataset(root, "train", mean, std, channels, augment=True, scale_radii=scale_radii)
+    train_set = PairedTiffDataset(root, "train", mean, std, channels, augment=True,
+                                 scale_radii=scale_radii, scale_strides=pyramid_strides(config)[:2])
     val_set = PairedTiffDataset(root, "val", mean, std, channels)
     logger.info("Dataset: %s train / %s validation images", len(train_set), len(val_set))
     generators = {"train": torch.Generator().manual_seed(config["seed"]),
@@ -183,15 +188,20 @@ def main() -> None:
     parameter_counts = model_parameter_counts(model)
     logger.info("Architecture: %s", architecture)
     logger.info("Model parameters: %s", parameter_counts)
+    if config["dense_encoder"]:
+        logger.info("Dense MiT | patch strides %s | feature strides on model input %s",
+                    model.config.strides, pyramid_strides(config))
     if config["native_scale_selection"]:
         logger.info("Module A | native sampling radii by stage %s | F1/F2 scale loss weight %.3g",
                     model.native_scale_selection.valid_radii, config["native_scale_weight"])
     if config["occupancy_transfer"]:
-        logger.info("Module B | gate cues %s | presence weight %.3g | conditional occupancy weight %.3g",
-                    config["occupancy_gate_cues"], config["presence_loss_weight"], config["occupancy_loss_weight"])
+        logger.info("Occupancy transfer | gate cues %s | F1 to F2 pooling %s | presence weight %.3g | occupancy weight %.3g",
+                    config["occupancy_gate_cues"], config["occupancy_pooling"],
+                    config["presence_loss_weight"], config["occupancy_loss_weight"])
     write_json(output / "architecture.json", architecture)
     write_json(output / "model_summary.json", {"architecture": architecture,
                "input_scale": config["input_scale"], "input_scale_policy": input_scale_policy(config),
+               "patch_strides": list(model.config.strides),
                "hidden_sizes": list(model.config.hidden_sizes),
                "decoder_hidden_size": model.config.decoder_hidden_size,
                "parameter_counts": parameter_counts})

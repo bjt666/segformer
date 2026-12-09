@@ -16,6 +16,7 @@ from torch.nn import functional as F
 
 
 _CUE_MODES = ("features", "presence", "presence_occupancy")
+_POOLING_MODES = ("legacy", "uniform", "adaptive")
 _CUE_CHANNELS = 6
 
 
@@ -43,6 +44,72 @@ class _PredictionHead(nn.Module):
         return self.layers(feature)
 
 
+class _AdaptiveFinePooling(nn.Module):
+    """Score fine pixels before merging a 2x2 cell, retaining the mean fallback.
+
+    Only F1->F2 uses this block. Uniform and adaptive controls instantiate the
+    same scorer; uniform bypasses its contribution exactly. The final scoring
+    layer starts at zero, so adaptive also begins with the ordinary mean.
+    """
+
+    def __init__(self, fine_channels: int, coarse_channels: int) -> None:
+        super().__init__()
+        width = max(8, min(32, fine_channels // 4))
+        self.fine_projection = nn.Conv2d(fine_channels, width, 1, bias=False)
+        self.context_projection = nn.Conv2d(coarse_channels, width, 1, bias=False)
+        self.scorer = nn.Sequential(
+            nn.Conv2d(2 * width + 2, width, 3, padding=1),
+            nn.GELU(), nn.Conv2d(width, 1, 1),
+        )
+        nn.init.zeros_(self.scorer[-1].weight)
+        nn.init.zeros_(self.scorer[-1].bias)
+
+    def forward(self, fine: torch.Tensor, coarse: torch.Tensor,
+                presence: torch.Tensor, occupied: torch.Tensor, *,
+                cues: str, adaptive: bool) -> torch.Tensor:
+        mean = F.avg_pool2d(fine, 2, 2, ceil_mode=True, count_include_pad=False)
+        if not adaptive:
+            # A true mean-pooling control: no attention-dependent residual or
+            # gradient reaches the scorer, while its checkpoint layout is kept.
+            return mean
+
+        zero = torch.zeros_like(presence)
+        p = presence if cues != "features" else zero
+        u = occupied if cues == "presence_occupancy" else zero
+        context = _upsample_to_fine(self.context_projection(coarse), fine.shape[-2:])
+        scores = self.scorer(torch.cat((self.fine_projection(fine), context,
+                                        p.to(fine.dtype), u.to(fine.dtype)), dim=1))
+
+        # Right/bottom padding only fills the incomplete 2x2 cell. Mask it out
+        # before normalization, including the 1x1 and one-pixel-wide cases.
+        pad = (0, fine.shape[-1] % 2, 0, fine.shape[-2] % 2)
+        scores = F.pad(scores.float(), pad)
+        valid = F.pad(torch.ones_like(presence, dtype=torch.float32), pad)
+        score_cells = torch.stack(
+            tuple(scores[..., row::2, column::2] for row in range(2) for column in range(2)), dim=2,
+        )
+        valid_cells = torch.stack(
+            tuple(valid[..., row::2, column::2] for row in range(2) for column in range(2)), dim=2,
+        )
+        weights = score_cells.masked_fill(valid_cells == 0, -torch.inf).softmax(dim=2)
+        uniform = valid_cells / valid_cells.sum(dim=2, keepdim=True)
+
+        # Centering weights, rather than subtracting two pooled feature maps,
+        # makes the initial zero-score residual exactly zero for valid cells.
+        # Before evidence scaling this is a normalized weighted mean.
+        padded = F.pad(fine, pad)
+        residual = torch.zeros_like(mean, dtype=torch.float32)
+        for index, (row, column) in enumerate((
+            (0, 0), (0, 1), (1, 0), (1, 1),
+        )):
+            residual = residual + (weights[:, :, index] - uniform[:, :, index]) * padded[..., row::2, column::2]
+        if cues != "features":
+            # Weak fine-level evidence continuously recovers the mean fallback.
+            # Feature-only controls must not leak presence through this scale.
+            residual = residual * F.max_pool2d(presence, 2, 2, ceil_mode=True)
+        return mean + residual.to(dtype=fine.dtype)
+
+
 class _DirectedTransfer(nn.Module):
     """Independent source projection and spatial gate for one directed edge."""
 
@@ -61,8 +128,11 @@ class _DirectedTransfer(nn.Module):
         nn.init.zeros_(self.gate[-1].bias)
 
     def forward(self, source: torch.Tensor, receiver: torch.Tensor,
-                cues: torch.Tensor, *, downsample: bool) -> torch.Tensor:
-        if downsample:
+                cues: torch.Tensor, *, downsample: bool,
+                pooled_source: torch.Tensor | None = None) -> torch.Tensor:
+        if pooled_source is not None:
+            source = pooled_source
+        elif downsample:
             source = F.avg_pool2d(source, kernel_size=2, stride=2,
                                   ceil_mode=True, count_include_pad=False)
         else:
@@ -115,9 +185,14 @@ class OccupancyTransfer(nn.Module):
     These cues are learned forward predictions, never ground-truth routing.
     They are inputs to a learned gate, not mandatory multiplicative masks;
     in particular, low receiver presence does not veto incoming information.
+
+    pooling='legacy' keeps the old state dictionary and computation exactly.
+    'uniform' and 'adaptive' add an identical fine-pixel scorer, used only for
+    the F1->F2 message. All other edges, p/r heads and edge cues are unchanged.
     """
 
-    def __init__(self, hidden_sizes: Sequence[int], *, cues: str) -> None:
+    def __init__(self, hidden_sizes: Sequence[int], *, cues: str,
+                 pooling: str = "legacy") -> None:
         super().__init__()
         self.hidden_sizes = tuple(hidden_sizes)
         if len(self.hidden_sizes) < 2 or any(
@@ -126,7 +201,10 @@ class OccupancyTransfer(nn.Module):
             raise ValueError("OccupancyTransfer requires at least two positive channel sizes.")
         if cues not in _CUE_MODES:
             raise ValueError(f"OccupancyTransfer cues must be one of {_CUE_MODES}.")
+        if pooling not in _POOLING_MODES:
+            raise ValueError(f"OccupancyTransfer pooling must be one of {_POOLING_MODES}.")
         self.cues = cues
+        self.pooling = pooling
         self.prediction_heads = nn.ModuleList(
             _PredictionHead(channels) for channels in self.hidden_sizes
         )
@@ -138,6 +216,11 @@ class OccupancyTransfer(nn.Module):
             _DirectedTransfer(coarse, fine)
             for fine, coarse in zip(self.hidden_sizes[:-1], self.hidden_sizes[1:])
         )
+        if pooling != "legacy":
+            # Keep legacy initialization/RNG and all unchanged edge weights
+            # identical. Both new controls build the same additional layers.
+            with torch.random.fork_rng(devices=[]):
+                self.adaptive_pool = _AdaptiveFinePooling(self.hidden_sizes[0], self.hidden_sizes[1])
 
     def forward(self, features: Sequence[torch.Tensor], *,
                 return_predictions: bool = False
@@ -174,8 +257,14 @@ class OccupancyTransfer(nn.Module):
             down_cues = _edge_cues(
                 presence[index + 1], occupied[index + 1], fine_presence, fine_occupied, self.cues,
             )
+            pooled = None
+            if index == 0 and self.pooling != "legacy":
+                pooled = self.adaptive_pool(
+                    fine, coarse, presence[index], occupied[index], cues=self.cues,
+                    adaptive=self.pooling == "adaptive",
+                )
             updates[index + 1] = updates[index + 1] + down(
-                fine, coarse, down_cues, downsample=True,
+                fine, coarse, down_cues, downsample=True, pooled_source=pooled,
             )
 
             target_size = fine.shape[-2:]

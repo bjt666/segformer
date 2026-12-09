@@ -3,6 +3,8 @@ data_root: dataset
 input_channels: [3, 2, 1]
 input_bands: [NIR, R, G]
 input_scale: 1.0
+# Dense-sampling experiment switch. The standard first MiT patch stride is 4.
+dense_encoder: false
 pretrained: true
 pretrained_model: nvidia/mit-b0
 epochs: 100
@@ -18,6 +20,7 @@ native_scale_weight: 0.05
 # B. All cue modes use the same gates, prediction heads and auxiliary losses.
 occupancy_transfer: false
 occupancy_gate_cues: presence_occupancy
+occupancy_pooling: legacy  # uniform and adaptive are the matched new F1→F2 pooling modes.
 presence_loss_weight: 0.1
 occupancy_loss_weight: 0.1
 

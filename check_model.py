@@ -23,6 +23,7 @@ def main():
     parser.add_argument("--config", required=True)
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--size", type=int, default=256)
+    parser.add_argument("--input-scale", type=float)
     parser.add_argument("--device")
     parser.add_argument("--load-pretrained", action="store_true")
     parser.add_argument("--pretrained-model")
@@ -69,6 +70,7 @@ def main():
                   "input_scale": config["input_scale"], "model_input_size": list(scaled_size((args.size, args.size), config["input_scale"])),
                   "context_input_size": [args.size, args.size] if config["shared_scale"] != "off" else None,
                   "input_scale_policy": input_scale_policy(config),
+                  "patch_strides": list(model.config.strides),
                   "device": str(device), "loss": losses["loss"].item(),
             "contrastive_loss": losses["contrastive_loss"].item() if contrastive is not None else None,
                   "parameters": model_parameter_counts(model),

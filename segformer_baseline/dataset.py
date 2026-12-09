@@ -58,7 +58,7 @@ def normalize_image(image: np.ndarray, channels: tuple[int, ...], mean: np.ndarr
 class PairedTiffDataset(Dataset):
     def __init__(self, root: Path, split: str, mean: np.ndarray, std: np.ndarray,
                  channels: tuple[int, ...] = DEFAULT_CHANNELS, augment: bool = False, *,
-                 scale_radii: tuple[int, ...] = ()) -> None:
+                 scale_radii: tuple[int, ...] = (), scale_strides: tuple[int, ...] = (4, 8)) -> None:
         self.image_dir = root / "images" / split
         self.mask_dir = root / "masks" / split
         images = {p.name: p for p in image_files(self.image_dir)}
@@ -78,6 +78,7 @@ class PairedTiffDataset(Dataset):
             raise ValueError("Normalization statistics must be finite, with positive standard deviations.")
         self.augment = augment
         self.scale_radii = tuple(scale_radii)
+        self.scale_strides = tuple(scale_strides)
 
     def __len__(self) -> int:
         return len(self.names)
@@ -104,7 +105,7 @@ class PairedTiffDataset(Dataset):
             from .native_scale import scale_targets
 
             sample["native_scale_targets"] = tuple(torch.from_numpy(target) for target in scale_targets(
-                mask, self.scale_radii,
+                mask, self.scale_radii, self.scale_strides,
             ))
         return sample
 

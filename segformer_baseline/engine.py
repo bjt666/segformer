@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 from tqdm import tqdm
 
-from .config import PYRAMID_STRIDES
+from .config import pyramid_strides
 from .contrastive import HardAlgaeContrastiveLoss
 from .error_diagnostics import ErrorDiagnostics
 from .error_refinement import balanced_error_loss
@@ -77,12 +77,14 @@ def training_losses(model, images: torch.Tensor, masks: torch.Tensor, criterion,
     if scale_weight > 0:
         if native_scale_targets is None:
             # Direct callers such as check_model do not use the training dataset.
-            per_image = [scale_targets(mask, settings["native_scale_radii"]) for mask in masks.detach().cpu().numpy()]
+            strides = pyramid_strides(settings)[:2]
+            per_image = [scale_targets(mask, settings["native_scale_radii"], strides)
+                         for mask in masks.detach().cpu().numpy()]
             native_scale_targets = [torch.from_numpy(np.stack(level)) for level in zip(*per_image)]
         native_scale_loss = _scale_routing_loss(outputs.scale_logits, native_scale_targets)
         loss = loss + scale_weight * native_scale_loss
     if use_occupancy:
-        presence_loss, occupancy_loss = occupancy_losses(outputs.occupancy_logits, masks, PYRAMID_STRIDES)
+        presence_loss, occupancy_loss = occupancy_losses(outputs.occupancy_logits, masks, pyramid_strides(settings))
         loss = loss + settings["presence_loss_weight"] * presence_loss + settings["occupancy_loss_weight"] * occupancy_loss
     contrastive_loss = None
     if use_contrastive:

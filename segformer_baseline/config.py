@@ -17,6 +17,7 @@ SPECTRAL_REFINEMENT_MODES = ("off", "concat", "local")
 TRAINING_LOSSES = ("cross_entropy", "cross_entropy_contrastive", "cross_entropy_lovasz")
 PYRAMID_STRIDES = (4, 8, 16, 32)
 OCCUPANCY_GATE_CUES = ("features", "presence", "presence_occupancy")
+OCCUPANCY_POOLING = ("legacy", "uniform", "adaptive")
 
 DEFAULTS: dict[str, Any] = {
     "data_root": "dataset", "output_dir": None, "epochs": 100,
@@ -24,6 +25,7 @@ DEFAULTS: dict[str, Any] = {
     "pretrained": True, "pretrained_model": "nvidia/mit-b0",
     "input_channels": [3, 2, 1], "input_bands": ["NIR", "R", "G"],
     "input_scale": 1.0,
+    "dense_encoder": False,
     "shared_scale": "off", "shared_scale_stages": [2, 3], "shared_scale_width": 32,
     "encoder_lr": 6e-5, "decoder_lr": 6e-4, "weight_decay": 0.01,
     "loss": "cross_entropy", "log_every": 20, "visualization_samples": 8,
@@ -33,7 +35,7 @@ DEFAULTS: dict[str, Any] = {
     "module_a": False, "module_b": False,
     "native_scale_selection": False, "native_scale_radii": [4, 8, 16, 32, 64],
     "native_scale_weight": 0.05,
-    "occupancy_transfer": False, "occupancy_gate_cues": "presence_occupancy",
+    "occupancy_transfer": False, "occupancy_gate_cues": "presence_occupancy", "occupancy_pooling": "legacy",
     "presence_loss_weight": 0.1, "occupancy_loss_weight": 0.1,
     "progressive_decoder": False,
     "local_kernels": [3, 5, 7], "refinement_stages": [1, 2],
@@ -77,6 +79,8 @@ def default_config() -> dict[str, Any]:
 
 
 def add_pyramid_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--dense-encoder", action=argparse.BooleanOptionalAction, default=None,
+                        help="Use stride 2 instead of stride 4 in the first MiT patch embedding")
     parser.add_argument("--native-scale-selection", action=argparse.BooleanOptionalAction, default=None,
                         help="Module A: native-scale receptive-field selection")
     parser.add_argument("--occupancy-transfer", action=argparse.BooleanOptionalAction, default=None,
@@ -84,6 +88,8 @@ def add_pyramid_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--progressive-decoder", action=argparse.BooleanOptionalAction, default=None,
                         help="Module C: progressive fusion and learned feature upsampling")
     parser.add_argument("--occupancy-gate-cues", choices=OCCUPANCY_GATE_CUES)
+    parser.add_argument("--occupancy-pooling", choices=OCCUPANCY_POOLING,
+                        help="Fine-to-coarse F1 to F2 pooling when occupancy transfer is enabled")
     for weight in ("native_scale_weight", "presence_loss_weight", "occupancy_loss_weight"):
         parser.add_argument("--" + weight.replace("_", "-"), type=float)
 
@@ -94,9 +100,13 @@ def decoder_options(config: dict[str, Any]) -> tuple[str, str]:
     return config["decoder_fusion"], config["decoder_upsampling"]
 
 
+def pyramid_strides(config: dict[str, Any]) -> tuple[int, ...]:
+    return tuple(stride // 2 for stride in PYRAMID_STRIDES) if config.get("dense_encoder") else PYRAMID_STRIDES
+
+
 def validate_config(config: dict[str, Any]) -> None:
     validate_input_scale(config["input_scale"])
-    for key in ("native_scale_selection", "occupancy_transfer", "progressive_decoder"):
+    for key in ("dense_encoder", "native_scale_selection", "occupancy_transfer", "progressive_decoder"):
         if type(config[key]) is not bool:
             raise ValueError(f"{key} must be true or false.")
     if config["decoder_fusion"] not in ("mlp", "progressive"):
@@ -116,10 +126,12 @@ def validate_config(config: dict[str, Any]) -> None:
     if (not isinstance(radii, list) or not radii
             or any(type(radius) is not int or radius < 1 for radius in radii)
             or radii != sorted(set(radii))
-            or not all(any(radius % stride == 0 for radius in radii) for stride in PYRAMID_STRIDES)):
+            or not all(any(radius % stride == 0 for radius in radii) for stride in pyramid_strides(config))):
         raise ValueError("native_scale_radii must be increasing positive integers with a valid bin at each MiT stride.")
     if config["occupancy_gate_cues"] not in OCCUPANCY_GATE_CUES:
         raise ValueError(f"occupancy_gate_cues must be one of {', '.join(OCCUPANCY_GATE_CUES)}.")
+    if config["occupancy_pooling"] not in OCCUPANCY_POOLING:
+        raise ValueError(f"occupancy_pooling must be one of {', '.join(OCCUPANCY_POOLING)}.")
     for key in ("native_scale_weight", "presence_loss_weight", "occupancy_loss_weight"):
         value = config[key]
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0:

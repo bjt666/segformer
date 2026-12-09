@@ -10,7 +10,7 @@ from operator import mul
 import torch
 from transformers import SegformerConfig, SegformerForImageClassification, SegformerForSemanticSegmentation
 
-from .config import DEFAULTS, PYRAMID_STRIDES, decoder_options, default_config, validate_config
+from .config import DEFAULTS, decoder_options, default_config, pyramid_strides, validate_config
 from .decoder import DecoderHead, DecoderSegformerForSemanticSegmentation
 from .discrimination import DiscriminativeEncoder, DiscriminationSegformerForSemanticSegmentation
 from .error_refinement import ErrorRefinement, ErrorRefinementSegformer
@@ -24,10 +24,11 @@ from .unravel import UnravelEncoder
 
 
 ARCHITECTURE_FIELDS = (
+    "dense_encoder",
     "shared_scale", "shared_scale_stages", "shared_scale_width",
     "module_a", "module_b", "local_kernels", "refinement_stages", "gate_mode",
     "native_scale_selection", "native_scale_radii", "native_scale_weight",
-    "occupancy_transfer", "occupancy_gate_cues", "presence_loss_weight", "occupancy_loss_weight",
+    "occupancy_transfer", "occupancy_gate_cues", "occupancy_pooling", "presence_loss_weight", "occupancy_loss_weight",
     "progressive_decoder",
     "gate_reduction", "gate_init_probability", "residual_init_std",
     "decoder_fusion", "decoder_upsampling", "upsample_channels",
@@ -193,20 +194,24 @@ def _attach_architecture(model, architecture: dict) -> None:
     model.config.local_refinement = copy.deepcopy(architecture)
     if architecture["shared_scale"] != "off" and getattr(model.config, "input_scale", 1.0) != 2.0:
         raise ValueError("Shared-scale models require input_scale: 2.0.")
+    strides = pyramid_strides(architecture)
+    if architecture["dense_encoder"] and tuple(model.config.strides) != (2, 2, 2, 2):
+        raise ValueError("Dense encoder metadata requires MiT patch strides [2, 2, 2, 2].")
     if architecture["native_scale_selection"] or architecture["occupancy_transfer"]:
         if getattr(model.config, "input_scale", 1.0) != 1.0:
             raise ValueError("Native-scale A/B require input_scale: 1.0.")
-        if not model.config.reshape_last_stage or tuple(accumulate(model.config.strides, mul)) != PYRAMID_STRIDES:
-            raise ValueError("Native-scale A/B require four spatial MiT stages at strides 4, 8, 16 and 32.")
+        if not model.config.reshape_last_stage or tuple(accumulate(model.config.strides, mul)) != strides:
+            raise ValueError(f"Native-scale A/B require four spatial MiT stages at strides {strides}.")
     if architecture["native_scale_selection"]:
         with torch.random.fork_rng(devices=[]):
             model.native_scale_selection = NativeScaleSelection(
-                model.config.hidden_sizes, PYRAMID_STRIDES, architecture["native_scale_radii"],
+                model.config.hidden_sizes, strides, architecture["native_scale_radii"],
             )
     if architecture["occupancy_transfer"]:
         with torch.random.fork_rng(devices=[]):
             model.occupancy_transfer = OccupancyTransfer(
                 model.config.hidden_sizes, cues=architecture["occupancy_gate_cues"],
+                pooling=architecture["occupancy_pooling"],
             )
     if _uses_custom_decoder(architecture):
         with torch.random.fork_rng(devices=[]):
@@ -267,6 +272,10 @@ def build_model(config: dict) -> SegformerForSemanticSegmentation:
         source = None
         model_config = SegformerConfig()  # Default MiT-B0 architecture.
     model_config.num_channels = len(channels)
+    if architecture["dense_encoder"]:
+        if tuple(model_config.strides) != (4, 2, 2, 2):
+            raise ValueError("Dense encoder expects the standard MiT patch layout before changing the first stride.")
+        model_config.strides = [2, 2, 2, 2]
     model_config.input_scale = validate_input_scale(config.get("input_scale", 1.0))
     model_config.num_labels = 2
     model_config.id2label = {0: "background", 1: "target"}

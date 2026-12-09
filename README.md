@@ -2,6 +2,34 @@
 
 用于四波段 TIFF 的二分类语义分割，包含配置控制的结构消融、训练、按轮次断点续训、独立评估、单图/文件夹预测、曲线和预测图片导出。支持原版基线、完整改进解码器、独立 FreqFusion、MiT/ResNet-50 双编码器及高分辨率恢复、前景／背景判别分支；旧实验保留用于复现。
 
+## 原图密集编码和 F1→F2 池化对照
+
+新实验沿用 `configs/segformer_b0_pyramid.yaml`。三组编码对照均使用原版 MLP 解码头、交叉熵、相同预训练初始化和原标注网格。
+
+| 组名 | 模型输入 | 首层步长 | 四级特征边长 |
+| --- | --- | --- | --- |
+| `baseline` | 原生 256 | 4 | 64 / 32 / 16 / 8 |
+| `image512` | 插值到 512 | 4 | 128 / 64 / 32 / 16 |
+| `dense` | 原生 256 | 2 | 128 / 64 / 32 / 16 |
+
+`dense_encoder: true` 只更改 MiT 首层卷积步长，预训练卷积权重的形状和数量相同。
+密集编码与 512 插值输入在原图上的采样方式有差异，两个配对控制用来检验这种差异。
+
+新版池化沿用 `occupancy_transfer` 的预测头、辅助监督和双向门控，只修改 F1→F2 的细到粗消息。
+`uniform` 使用有效子位置的平均值，`adaptive` 在汇聚前对 2×2 邻域中有效的细位置打分，并在均值上加局部加权修正。
+使用存在提示时，细层存在概率越低，修正幅度越小，输出越接近普通均值。
+这两组使用相同的参数布局和初始化。`legacy` 保留旧检查点的池化路径。
+密集编码与占比传递可以单独开启或搭配，采用对应的原图格子生成辅助目标。
+验证诊断始终按原图 16×16 格分层，以便比较不同编码步长的模型。
+
+```bash
+RUN_ROOT=outputs/gf16m_dense_s42 bash scripts/run_scale_occupancy.sh baseline image512 dense
+RUN_ROOT=outputs/gf16m_dense_s42 bash scripts/run_scale_occupancy.sh dense-uniform dense-adaptive
+```
+
+`pool-uniform`、`pool-adaptive` 可在标准 MiT 步长上单独比较池化。
+脚本按同一验证集马尾藻 IoU 选择每组权重，并写出各自的 `evaluation/val/metrics.json` 和 `occupancy_diagnostics.json`。
+
 ## GF 16 m 的 A / B / C 四级特征实验
 
 使用 `configs/segformer_b0_pyramid.yaml`，统一原生 256 输入、NIR/R/G、ImageNet MiT-B0 和像素交叉熵。

@@ -15,6 +15,7 @@ fi
 for MODE in "$@"; do
   case "$MODE" in
     baseline|a|b|c|ab|ac|bc|abc|a-no-scale-loss|ab-features|ab-presence) ;;
+    image512|dense|pool-uniform|pool-adaptive|dense-uniform|dense-adaptive) ;;
     *) printf 'Unknown variant: %s\n' "$MODE" >&2; exit 2 ;;
   esac
 done
@@ -32,10 +33,19 @@ for MODE in "$@"; do
     a|ab|ac|abc|a-no-scale-loss|ab-features|ab-presence) variant_args+=(--native-scale-selection) ;;
   esac
   case "$MODE" in
-    b|ab|bc|abc|ab-features|ab-presence) variant_args+=(--occupancy-transfer) ;;
+    b|ab|bc|abc|ab-features|ab-presence|pool-uniform|pool-adaptive|dense-uniform|dense-adaptive)
+      variant_args+=(--occupancy-transfer) ;;
   esac
   case "$MODE" in
     c|ac|bc|abc) variant_args+=(--progressive-decoder) ;;
+  esac
+  case "$MODE" in
+    image512) variant_args+=(--input-scale 2) ;;
+    dense|dense-uniform|dense-adaptive) variant_args+=(--dense-encoder) ;;
+  esac
+  case "$MODE" in
+    pool-uniform|dense-uniform) variant_args+=(--occupancy-pooling uniform) ;;
+    pool-adaptive|dense-adaptive) variant_args+=(--occupancy-pooling adaptive) ;;
   esac
   case "$MODE" in
     a-no-scale-loss) variant_args+=(--native-scale-weight 0) ;;

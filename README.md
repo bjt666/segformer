@@ -2,7 +2,40 @@
 
 用于四波段 TIFF 的二分类语义分割，包含配置控制的结构消融、训练、按轮次断点续训、独立评估、单图/文件夹预测、曲线和预测图片导出。支持原版基线、完整改进解码器、独立 FreqFusion、MiT/ResNet-50 双编码器及高分辨率恢复、前景／背景判别分支；旧实验保留用于复现。
 
-## 当前实验：共享 B0 的双尺度编码与 F2/F3 交互
+## GF 16 m 的 A / B / C 四级特征实验
+
+使用 `configs/segformer_b0_pyramid.yaml`，统一原生 256 输入、NIR/R/G、ImageNet MiT-B0 和像素交叉熵。
+三个开关相互独立，基线配置默认全部关闭。新 A、B 接在 MiT 的四级输出与解码器之间。
+
+| 模块 | YAML 开关 | 功能 |
+| --- | --- | --- |
+| A | `native_scale_selection: true` | 各层按原图采样半径选择深度卷积分支。F1、F2 使用完整连通斑块的等效半径软标签 |
+| B | `occupancy_transfer: true` | 相邻尺度同步双向残差传递，以存在和条件占比预测引导门控 |
+| C | `progressive_decoder: true` | 复用现有渐进融合和两级分类前特征细化。关闭时本配置用原版解码头 |
+
+A 的原图采样半径默认 `[4, 8, 16, 32, 64]`，只保留各层能整数表示的膨胀率。
+目标由训练增强后的掩膜生成。触边与低于该层最小半径的连通域不参与尺度辅助监督，主分割损失覆盖全图。
+`native_scale_weight: 0` 用于保留同样的 A 结构、关闭尺度辅助损失。
+B 训练存在预测和含藻格子的条件占比预测。三种 `occupancy_gate_cues` 模式共享同一结构和辅助损失。
+`features` 仅让门控读取特征，`presence` 加入存在提示，`presence_occupancy` 再加入占比提示。
+C 开关选择 `progressive / learned` 解码组合，独立于 `freqfusion`。
+模型评估与预测从检查点重建结构，旧配置和检查点继续使用既有开关。
+
+```bash
+python -m pip install -r requirements.txt
+python check_model.py --config configs/segformer_b0_pyramid.yaml \
+    --native-scale-selection --occupancy-transfer --progressive-decoder
+bash scripts/run_scale_occupancy.sh baseline a b ab
+bash scripts/run_scale_occupancy.sh c abc
+bash scripts/run_scale_occupancy.sh a-no-scale-loss ab-features ab-presence
+```
+
+脚本把各组结果写到 `outputs/gf16m_pyramid_s42/<组名>`，按验证集 IoU 选出的 `best.pt` 评估 `val`。
+可通过 `PRETRAINED_MODEL` 指定现有本地 MiT 权重目录，通过 `DATA_ROOT` 指定数据集位置。
+若中断，用 `python train.py --resume <实验目录>/checkpoints/last.pt` 恢复同一组。评估时可用
+`evaluate.py --occupancy-diagnostics` 同时保存 F3 低占比格的前景召回及无藻格的像元误报率。
+
+## 共享 B0 的双尺度编码与 F2/F3 交互
 
 保留现有渐进解码器、可学习上采样、FreqFusion 和 CE＋0.1 前景 Lovász。
 同一张原始图先用原训练集统计归一化：一路保持256，一路双线性插值至512。

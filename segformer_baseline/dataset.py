@@ -57,7 +57,8 @@ def normalize_image(image: np.ndarray, channels: tuple[int, ...], mean: np.ndarr
 
 class PairedTiffDataset(Dataset):
     def __init__(self, root: Path, split: str, mean: np.ndarray, std: np.ndarray,
-                 channels: tuple[int, ...] = DEFAULT_CHANNELS, augment: bool = False) -> None:
+                 channels: tuple[int, ...] = DEFAULT_CHANNELS, augment: bool = False, *,
+                 scale_radii: tuple[int, ...] = ()) -> None:
         self.image_dir = root / "images" / split
         self.mask_dir = root / "masks" / split
         images = {p.name: p for p in image_files(self.image_dir)}
@@ -76,6 +77,7 @@ class PairedTiffDataset(Dataset):
         if not np.isfinite(self.mean).all() or not np.isfinite(self.std).all() or (self.std <= 0).any():
             raise ValueError("Normalization statistics must be finite, with positive standard deviations.")
         self.augment = augment
+        self.scale_radii = tuple(scale_radii)
 
     def __len__(self) -> int:
         return len(self.names)
@@ -93,11 +95,18 @@ class PairedTiffDataset(Dataset):
             if turns:
                 image = np.rot90(image, turns, axes=(0, 1))
                 mask = np.rot90(mask, turns)
-        return {
+        sample = {
             "image": normalize_image(image, self.channels, self.mean, self.std),
             "mask": torch.from_numpy(np.ascontiguousarray(mask, dtype=np.int64)),
             "name": name, "image_path": str(self.image_dir / name),
         }
+        if self.scale_radii:
+            from .native_scale import scale_targets
+
+            sample["native_scale_targets"] = tuple(torch.from_numpy(target) for target in scale_targets(
+                mask, self.scale_radii,
+            ))
+        return sample
 
 
 def compute_train_stats(root: Path, channels: tuple[int, ...]) -> tuple[np.ndarray, np.ndarray]:

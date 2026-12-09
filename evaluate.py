@@ -31,6 +31,8 @@ def main() -> None:
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--log-every", type=int, default=20)
     parser.add_argument("--visualization-samples", type=int, default=8)
+    parser.add_argument("--occupancy-diagnostics", action="store_true",
+                        help="Export native stride-16 sparse-foreground recall and empty-region FP rates")
     args = parser.parse_args()
     if args.batch_size < 1 or args.num_workers < 0 or args.log_every < 1 or args.visualization_samples < 0:
         parser.error("batch-size/log-every must be positive; num-workers/visualization-samples must be nonnegative")
@@ -49,7 +51,8 @@ def main() -> None:
     model = model_from_checkpoint(checkpoint).to(device)
     result = evaluate_model(model, loader, device, nn.CrossEntropyLoss(),
                             description=f"Evaluate {args.split}", log_every=args.log_every,
-                            sample_limit=args.visualization_samples)
+                            sample_limit=args.visualization_samples,
+                            occupancy_diagnostics=args.occupancy_diagnostics)
     report = {"split": args.split, "num_images": result["num_images"],
               "checkpoint": str(args.checkpoint.resolve()), "checkpoint_sha256": file_sha256(args.checkpoint),
               "checkpoint_epoch": checkpoint.get("epoch"), "input_channels": list(channels),
@@ -59,6 +62,14 @@ def main() -> None:
               "loss": result["loss"], **result["metrics"],
               "confusion_matrix": result["confusion"].tolist(), "metric_policy": METRIC_POLICY}
     write_json(output / "metrics.json", report)
+    if args.occupancy_diagnostics:
+        write_json(output / "occupancy_diagnostics.json", {
+            **result["occupancy_diagnostics"],
+            "split": args.split, "num_images": result["num_images"],
+            "checkpoint": report["checkpoint"], "checkpoint_sha256": report["checkpoint_sha256"],
+            "checkpoint_epoch": report["checkpoint_epoch"],
+            "input_scale": report["input_scale"], "architecture": report["architecture"],
+        })
     if result["error_diagnostics"] is not None:
         write_json(output / "error_diagnostics.json", {
             "split": args.split, "num_images": result["num_images"],

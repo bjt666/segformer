@@ -1,0 +1,26 @@
+# GF 16 m baseline. Switches can also be set with the corresponding CLI flags.
+data_root: dataset
+input_channels: [3, 2, 1]
+input_bands: [NIR, R, G]
+input_scale: 1.0
+pretrained: true
+pretrained_model: nvidia/mit-b0
+epochs: 100
+batch_size: 8
+seed: 42
+loss: cross_entropy
+
+# A. Radii are in original image pixels. The scale loss supervises F1/F2 only.
+native_scale_selection: false
+native_scale_radii: [4, 8, 16, 32, 64]
+native_scale_weight: 0.05
+
+# B. All cue modes use the same gates, prediction heads and auxiliary losses.
+occupancy_transfer: false
+occupancy_gate_cues: presence_occupancy
+presence_loss_weight: 0.1
+occupancy_loss_weight: 0.1
+
+# C. When off, use the original SegFormer MLP decoder.
+progressive_decoder: false
+freqfusion: false

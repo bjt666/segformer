@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import copy
 import logging
+from itertools import accumulate
+from operator import mul
 
 import torch
 from transformers import SegformerConfig, SegformerForImageClassification, SegformerForSemanticSegmentation
 
-from .config import DEFAULTS, default_config, validate_config
+from .config import DEFAULTS, PYRAMID_STRIDES, decoder_options, default_config, validate_config
 from .decoder import DecoderHead, DecoderSegformerForSemanticSegmentation
 from .discrimination import DiscriminativeEncoder, DiscriminationSegformerForSemanticSegmentation
 from .error_refinement import ErrorRefinement, ErrorRefinementSegformer
 from .hybrid import DualEncoder, DualSegformerForSemanticSegmentation, HighResolutionFusion
 from .input_scale import checkpoint_input_scale, validate_input_scale
+from .native_scale import NativeScaleSelection
+from .occupancy_transfer import OccupancyTransfer
 from .refinement import RefinedDecodeHead
 from .shared_scale import SharedScaleFusion, SharedScaleSegformer
 from .unravel import UnravelEncoder
@@ -22,6 +26,9 @@ from .unravel import UnravelEncoder
 ARCHITECTURE_FIELDS = (
     "shared_scale", "shared_scale_stages", "shared_scale_width",
     "module_a", "module_b", "local_kernels", "refinement_stages", "gate_mode",
+    "native_scale_selection", "native_scale_radii", "native_scale_weight",
+    "occupancy_transfer", "occupancy_gate_cues", "presence_loss_weight", "occupancy_loss_weight",
+    "progressive_decoder",
     "gate_reduction", "gate_init_probability", "residual_init_std",
     "decoder_fusion", "decoder_upsampling", "upsample_channels",
     "freqfusion", "freqfusion_compressed_channels", "freqfusion_lowpass_kernel",
@@ -49,7 +56,10 @@ def architecture_from_config(config: dict) -> dict:
         validation["input_scale"] = 2.0
     if architecture["spectral_refinement"] != "off":
         validation["input_channels"] = config.get("input_channels", validation["input_channels"])
+    if "input_scale" in config:
+        validation["input_scale"] = config["input_scale"]
     validate_config(validation)
+    architecture["decoder_fusion"], architecture["decoder_upsampling"] = decoder_options(architecture)
     # Stage order does not change the computation or state-dict layout.
     architecture["refinement_stages"] = sorted(architecture["refinement_stages"])
     architecture["shared_scale_stages"] = sorted(architecture["shared_scale_stages"])
@@ -132,6 +142,8 @@ def model_parameter_counts(model) -> dict:
             "high_resolution_branch": highres, "high_resolution_fusion": highres_fusion,
             "encoder_discrimination": discrimination,
             "encoder_unravel": unravel,
+            "native_scale_selection": count(model.native_scale_selection) if hasattr(model, "native_scale_selection") else 0,
+            "occupancy_transfer": count(model.occupancy_transfer) if hasattr(model, "occupancy_transfer") else 0,
             "shared_scale_fusion": count(model.shared_scale_fusion) if hasattr(model, "shared_scale_fusion") else 0,
             "error_refinement": count(model.error_refinement) if hasattr(model, "error_refinement") else 0,
             "decoder": decoder, "original_decoder": original_decoder,
@@ -156,6 +168,10 @@ def optimizer_parameter_groups(model, config: dict) -> list[dict]:
         new_parameters.extend(model.error_refinement.parameters())
     if hasattr(model, "shared_scale_fusion"):
         new_parameters.extend(model.shared_scale_fusion.parameters())
+    if hasattr(model, "native_scale_selection"):
+        new_parameters.extend(model.native_scale_selection.parameters())
+    if hasattr(model, "occupancy_transfer"):
+        new_parameters.extend(model.occupancy_transfer.parameters())
     new_ids = {id(parameter) for parameter in new_parameters}
     backbone = [parameter for parameter in model.segformer.parameters() if id(parameter) not in new_ids]
     decoder_and_branch = list(model.decode_head.parameters()) + new_parameters
@@ -177,6 +193,21 @@ def _attach_architecture(model, architecture: dict) -> None:
     model.config.local_refinement = copy.deepcopy(architecture)
     if architecture["shared_scale"] != "off" and getattr(model.config, "input_scale", 1.0) != 2.0:
         raise ValueError("Shared-scale models require input_scale: 2.0.")
+    if architecture["native_scale_selection"] or architecture["occupancy_transfer"]:
+        if getattr(model.config, "input_scale", 1.0) != 1.0:
+            raise ValueError("Native-scale A/B require input_scale: 1.0.")
+        if not model.config.reshape_last_stage or tuple(accumulate(model.config.strides, mul)) != PYRAMID_STRIDES:
+            raise ValueError("Native-scale A/B require four spatial MiT stages at strides 4, 8, 16 and 32.")
+    if architecture["native_scale_selection"]:
+        with torch.random.fork_rng(devices=[]):
+            model.native_scale_selection = NativeScaleSelection(
+                model.config.hidden_sizes, PYRAMID_STRIDES, architecture["native_scale_radii"],
+            )
+    if architecture["occupancy_transfer"]:
+        with torch.random.fork_rng(devices=[]):
+            model.occupancy_transfer = OccupancyTransfer(
+                model.config.hidden_sizes, cues=architecture["occupancy_gate_cues"],
+            )
     if _uses_custom_decoder(architecture):
         with torch.random.fork_rng(devices=[]):
             model.decode_head = DecoderHead(model.decode_head, model.config, architecture)
@@ -221,6 +252,7 @@ def _new_model(model_config: SegformerConfig, architecture: dict) -> SegformerFo
                    else DualSegformerForSemanticSegmentation if architecture["dual_encoder"]
                    else DiscriminationSegformerForSemanticSegmentation if architecture["encoder_discrimination"]
                    else DecoderSegformerForSemanticSegmentation if _uses_custom_decoder(architecture)
+                   or architecture["native_scale_selection"] or architecture["occupancy_transfer"]
                    else SegformerForSemanticSegmentation)
     return model_class(model_config)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import copy
 import math
 from pathlib import Path
@@ -14,6 +15,8 @@ from .input_scale import validate_input_scale
 
 SPECTRAL_REFINEMENT_MODES = ("off", "concat", "local")
 TRAINING_LOSSES = ("cross_entropy", "cross_entropy_contrastive", "cross_entropy_lovasz")
+PYRAMID_STRIDES = (4, 8, 16, 32)
+OCCUPANCY_GATE_CUES = ("features", "presence", "presence_occupancy")
 
 DEFAULTS: dict[str, Any] = {
     "data_root": "dataset", "output_dir": None, "epochs": 100,
@@ -28,6 +31,11 @@ DEFAULTS: dict[str, Any] = {
     "contrastive_weight": 0.1, "contrastive_temperature": 0.1,
     "contrastive_samples": 128, "contrastive_warmup_epochs": 5,
     "module_a": False, "module_b": False,
+    "native_scale_selection": False, "native_scale_radii": [4, 8, 16, 32, 64],
+    "native_scale_weight": 0.05,
+    "occupancy_transfer": False, "occupancy_gate_cues": "presence_occupancy",
+    "presence_loss_weight": 0.1, "occupancy_loss_weight": 0.1,
+    "progressive_decoder": False,
     "local_kernels": [3, 5, 7], "refinement_stages": [1, 2],
     "gate_mode": "deep_shallow", "gate_reduction": 4,
     "gate_init_probability": 1 / 3, "residual_init_std": 0.001,
@@ -68,8 +76,54 @@ def default_config() -> dict[str, Any]:
     return copy.deepcopy(DEFAULTS)
 
 
+def add_pyramid_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--native-scale-selection", action=argparse.BooleanOptionalAction, default=None,
+                        help="Module A: native-scale receptive-field selection")
+    parser.add_argument("--occupancy-transfer", action=argparse.BooleanOptionalAction, default=None,
+                        help="Module B: bidirectional transfer between adjacent pyramid levels")
+    parser.add_argument("--progressive-decoder", action=argparse.BooleanOptionalAction, default=None,
+                        help="Module C: progressive fusion and learned feature upsampling")
+    parser.add_argument("--occupancy-gate-cues", choices=OCCUPANCY_GATE_CUES)
+    for weight in ("native_scale_weight", "presence_loss_weight", "occupancy_loss_weight"):
+        parser.add_argument("--" + weight.replace("_", "-"), type=float)
+
+
+def decoder_options(config: dict[str, Any]) -> tuple[str, str]:
+    if config.get("progressive_decoder", False):
+        return "progressive", "learned"
+    return config["decoder_fusion"], config["decoder_upsampling"]
+
+
 def validate_config(config: dict[str, Any]) -> None:
     validate_input_scale(config["input_scale"])
+    for key in ("native_scale_selection", "occupancy_transfer", "progressive_decoder"):
+        if type(config[key]) is not bool:
+            raise ValueError(f"{key} must be true or false.")
+    if config["decoder_fusion"] not in ("mlp", "progressive"):
+        raise ValueError("decoder_fusion must be mlp or progressive.")
+    if config["decoder_upsampling"] not in ("bilinear", "learned"):
+        raise ValueError("decoder_upsampling must be bilinear or learned.")
+    fusion, upsampling = decoder_options(config)
+    config = dict(config, decoder_fusion=fusion, decoder_upsampling=upsampling)
+    if config["native_scale_selection"] or config["occupancy_transfer"]:
+        if config["input_scale"] != 1.0:
+            raise ValueError("Native-scale A/B require input_scale: 1.0 so features align with native mask cells.")
+        if config["shared_scale"] != "off" or any(config[key] for key in (
+            "dual_encoder", "encoder_discrimination", "error_refinement",
+        )):
+            raise ValueError("Native-scale A/B require the single-pyramid SegFormer forward path.")
+    radii = config["native_scale_radii"]
+    if (not isinstance(radii, list) or not radii
+            or any(type(radius) is not int or radius < 1 for radius in radii)
+            or radii != sorted(set(radii))
+            or not all(any(radius % stride == 0 for radius in radii) for stride in PYRAMID_STRIDES)):
+        raise ValueError("native_scale_radii must be increasing positive integers with a valid bin at each MiT stride.")
+    if config["occupancy_gate_cues"] not in OCCUPANCY_GATE_CUES:
+        raise ValueError(f"occupancy_gate_cues must be one of {', '.join(OCCUPANCY_GATE_CUES)}.")
+    for key in ("native_scale_weight", "presence_loss_weight", "occupancy_loss_weight"):
+        value = config[key]
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"{key} must be finite and nonnegative.")
     if config["shared_scale"] not in ("off", "plain", "interaction"):
         raise ValueError("shared_scale must be off, plain or interaction.")
     stages = config["shared_scale_stages"]
@@ -165,10 +219,6 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ValueError("discrimination_aux_weight must be finite and nonnegative.")
     if config["encoder_discrimination"] and config["discrimination_mode"] == "auxiliary" and auxiliary_weight == 0:
         raise ValueError("Auxiliary-only discrimination requires discrimination_aux_weight > 0.")
-    if config["decoder_fusion"] not in ("mlp", "progressive"):
-        raise ValueError("decoder_fusion must be mlp or progressive.")
-    if config["decoder_upsampling"] not in ("bilinear", "learned"):
-        raise ValueError("decoder_upsampling must be bilinear or learned.")
     if config["spectral_refinement"] not in SPECTRAL_REFINEMENT_MODES:
         raise ValueError("spectral_refinement must be off, concat or local.")
     if config["spectral_refinement"] != "off":

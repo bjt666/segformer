@@ -10,7 +10,7 @@ import json
 
 import torch
 
-from segformer_baseline.config import TRAINING_LOSSES, default_config, read_config, validate_config
+from segformer_baseline.config import TRAINING_LOSSES, add_pyramid_arguments, default_config, read_config, validate_config
 from segformer_baseline.contrastive import HardAlgaeContrastiveLoss
 from segformer_baseline.engine import training_losses
 from segformer_baseline.model import build_model, model_parameter_counts, optimizer_parameter_groups
@@ -25,19 +25,14 @@ def main():
     parser.add_argument("--size", type=int, default=256)
     parser.add_argument("--device")
     parser.add_argument("--load-pretrained", action="store_true")
+    parser.add_argument("--pretrained-model")
     parser.add_argument("--cnn-pretrained-model")
     parser.add_argument("--loss", choices=TRAINING_LOSSES)
+    add_pyramid_arguments(parser)
     args = parser.parse_args()
     config = dict(default_config(), **read_config(args.config))
     config["pretrained"] = args.load_pretrained
-    if args.batch_size is not None:
-        config["batch_size"] = args.batch_size
-    if args.device:
-        config["device"] = args.device
-    if args.cnn_pretrained_model:
-        config["cnn_pretrained_model"] = args.cnn_pretrained_model
-    if args.loss:
-        config["loss"] = args.loss
+    config.update({key: value for key, value in vars(args).items() if key in config and value is not None})
     validate_config(config)
     if args.size < 32:
         parser.error("size must be at least 32 for the four-stage encoder")
@@ -50,6 +45,11 @@ def main():
         optimizer = torch.optim.AdamW(optimizer_parameter_groups(model, config), weight_decay=config["weight_decay"])
         images = torch.randn(config["batch_size"], len(config["input_channels"]), args.size, args.size, device=device)
         masks = torch.randint(0, 2, (config["batch_size"], args.size, args.size), device=device)
+        if config["native_scale_selection"] and config["native_scale_weight"] > 0:
+            # A complete foreground component exercises the F1/F2 routing labels.
+            masks.zero_()
+            low, high = args.size // 4, 3 * args.size // 4
+            masks[:, low:high, low:high] = 1
         contrastive = HardAlgaeContrastiveLoss(config) if config["loss"] == "cross_entropy_contrastive" else None
         lovasz_weight = config["lovasz_weight"] if config["loss"] == "cross_entropy_lovasz" else 0.0
         losses = training_losses(model, images, masks, torch.nn.CrossEntropyLoss(),
@@ -76,6 +76,11 @@ def main():
                   "peak_reserved_mib": torch.cuda.max_memory_reserved(device) / 1024**2 if device.type == "cuda" else None}
         if lovasz_weight:
             report["lovasz_loss"] = losses["lovasz_loss"].item()
+        for key in ("native_scale_loss", "presence_loss", "occupancy_loss"):
+            if losses[key] is not None:
+                report[key] = losses[key].item()
+        if config["native_scale_selection"]:
+            report["native_scale_radii_by_stage"] = model.native_scale_selection.valid_radii
         if config["error_refinement"]:
             report.update({"error_mode": config["error_refinement_mode"],
                            "error_risk_loss": losses["error_risk_loss"].item(),

@@ -18,7 +18,8 @@ from segformer_baseline.checkpoint import (
     preprocessing_from_checkpoint, restore_rng,
 )
 from segformer_baseline.config import (
-    DEFAULTS, SPECTRAL_REFINEMENT_MODES, TRAINING_LOSSES, default_config, read_config, save_config, validate_config,
+    DEFAULTS, SPECTRAL_REFINEMENT_MODES, TRAINING_LOSSES, add_pyramid_arguments, decoder_options,
+    default_config, read_config, save_config, validate_config,
 )
 from segformer_baseline.contrastive import HardAlgaeContrastiveLoss
 from segformer_baseline.dataset import PairedTiffDataset, build_manifest, compute_train_stats
@@ -53,6 +54,7 @@ def parse_args() -> argparse.Namespace:
                         help="Override the YAML spectral refinement mode")
     parser.add_argument("--loss", choices=TRAINING_LOSSES, help="Override the YAML training loss")
     parser.add_argument("--no-pretrained", dest="pretrained", action="store_false", default=None)
+    add_pyramid_arguments(parser)
     return parser.parse_args()
 
 
@@ -97,8 +99,12 @@ def prepare_config(args: argparse.Namespace, checkpoint: dict | None) -> dict:
         variant = "baseline"
         if config["module_a"]:
             variant = "a" if not config["module_b"] else f"ab-{config['gate_mode']}"
-        elif config["decoder_fusion"] != "mlp" or config["decoder_upsampling"] != "bilinear":
-            variant = f"decoder-{config['decoder_fusion']}-{config['decoder_upsampling']}"
+        elif decoder_options(config) != ("mlp", "bilinear"):
+            variant = "decoder-" + "-".join(decoder_options(config))
+        if config["native_scale_selection"]:
+            variant += "-native-scale"
+        if config["occupancy_transfer"]:
+            variant += f"-occupancy-{config['occupancy_gate_cues']}"
         if config["freqfusion"]:
             variant = "freqfusion" if variant == "baseline" else f"{variant}-freqfusion"
         if config["spectral_refinement"] != "off":
@@ -158,7 +164,10 @@ def main() -> None:
         logger.info("Computing normalization from selected training bands only.")
         mean, std = compute_train_stats(root, channels)
     logger.info("Normalization mean=%s std=%s", mean.tolist(), std.tolist())
-    train_set = PairedTiffDataset(root, "train", mean, std, channels, augment=True)
+    scale_radii = tuple(config["native_scale_radii"]) if (
+        config["native_scale_selection"] and config["native_scale_weight"] > 0
+    ) else ()
+    train_set = PairedTiffDataset(root, "train", mean, std, channels, augment=True, scale_radii=scale_radii)
     val_set = PairedTiffDataset(root, "val", mean, std, channels)
     logger.info("Dataset: %s train / %s validation images", len(train_set), len(val_set))
     generators = {"train": torch.Generator().manual_seed(config["seed"]),
@@ -174,6 +183,12 @@ def main() -> None:
     parameter_counts = model_parameter_counts(model)
     logger.info("Architecture: %s", architecture)
     logger.info("Model parameters: %s", parameter_counts)
+    if config["native_scale_selection"]:
+        logger.info("Module A | native sampling radii by stage %s | F1/F2 scale loss weight %.3g",
+                    model.native_scale_selection.valid_radii, config["native_scale_weight"])
+    if config["occupancy_transfer"]:
+        logger.info("Module B | gate cues %s | presence weight %.3g | conditional occupancy weight %.3g",
+                    config["occupancy_gate_cues"], config["presence_loss_weight"], config["occupancy_loss_weight"])
     write_json(output / "architecture.json", architecture)
     write_json(output / "model_summary.json", {"architecture": architecture,
                "input_scale": config["input_scale"], "input_scale_policy": input_scale_policy(config),
@@ -305,6 +320,9 @@ def main() -> None:
             row.update({"train_main_loss": train_result["main_loss"],
                         "train_aux_loss": train_result["auxiliary_loss"],
                         "train_aux_weight": config["discrimination_aux_weight"]})
+        for key in ("native_scale_loss", "presence_loss", "occupancy_loss"):
+            if key in train_result:
+                row[f"train_{key}"] = train_result[key]
         if contrastive is not None:
             row.update({"train_main_loss": train_result["main_loss"],
                         "train_contrastive_loss": train_result["contrastive_loss"],

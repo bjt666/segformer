@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 @dataclass
 class DecoderFeatureOutput(SemanticSegmenterOutput):
     decoder_features: torch.Tensor | None = None
+    scale_logits: tuple[torch.Tensor, ...] | None = None
+    occupancy_logits: tuple[torch.Tensor, ...] | None = None
 
 
 class _ConvBnRelu(nn.Module):
@@ -316,7 +318,7 @@ class DecoderHead(nn.Module):
 
 
 class DecoderSegformerForSemanticSegmentation(SegformerForSemanticSegmentation):
-    """Preserve the HF constructor and pass actual image sizes to DecoderHead.
+    """Run optional pyramid transforms before either supported decoder.
 
     A regular or refinement decode head delegates to the original HF forward,
     preserving the baseline and existing A/B behavior. The DecoderHead branch
@@ -333,8 +335,12 @@ class DecoderSegformerForSemanticSegmentation(SegformerForSemanticSegmentation):
         return_dict: bool | None = None,
         *,
         return_decoder_features: bool = False,
+        return_pyramid_aux: bool = False,
     ) -> tuple | SemanticSegmenterOutput:
-        if not isinstance(self.decode_head, DecoderHead):
+        custom_head = isinstance(self.decode_head, DecoderHead)
+        scale_selection = getattr(self, "native_scale_selection", None)
+        occupancy_transfer = getattr(self, "occupancy_transfer", None)
+        if not (custom_head or scale_selection is not None or occupancy_transfer is not None):
             if return_decoder_features:
                 raise ValueError("Returning decoder features requires DecoderHead.")
             return super().forward(
@@ -363,8 +369,19 @@ class DecoderSegformerForSemanticSegmentation(SegformerForSemanticSegmentation):
             output_hidden_states=True,
             return_dict=True,
         )
-        decoded = self.decode_head(outputs.hidden_states, input_size=pixel_values.shape[-2:],
-                                    pixel_values=pixel_values, return_features=return_decoder_features)
+        features = outputs.hidden_states
+        scale_logits, occupancy_logits = (), ()
+        if scale_selection is not None:
+            features, scale_logits = scale_selection(features, return_routing=return_pyramid_aux)
+        if occupancy_transfer is not None:
+            features, occupancy_logits = occupancy_transfer(features, return_predictions=return_pyramid_aux)
+        if custom_head:
+            decoded = self.decode_head(features, input_size=pixel_values.shape[-2:],
+                                       pixel_values=pixel_values, return_features=return_decoder_features)
+        else:
+            if return_decoder_features:
+                raise ValueError("Returning decoder features requires DecoderHead.")
+            decoded = self.decode_head(features)
         if return_decoder_features:
             logits, decoder_features = decoded
         else:
@@ -386,6 +403,8 @@ class DecoderSegformerForSemanticSegmentation(SegformerForSemanticSegmentation):
                 output += (outputs.attentions,)
             if return_decoder_features:
                 output += (decoder_features,)
+            if return_pyramid_aux:
+                output += (scale_logits, occupancy_logits)
             return (loss,) + output if loss is not None else output
 
         output_fields = dict(
@@ -394,6 +413,9 @@ class DecoderSegformerForSemanticSegmentation(SegformerForSemanticSegmentation):
             hidden_states=outputs.hidden_states if output_hidden_states else None,
             attentions=outputs.attentions,
         )
-        if return_decoder_features:
-            return DecoderFeatureOutput(**output_fields, decoder_features=decoder_features)
+        if return_decoder_features or return_pyramid_aux:
+            return DecoderFeatureOutput(
+                **output_fields, decoder_features=decoder_features if return_decoder_features else None,
+                scale_logits=scale_logits or None, occupancy_logits=occupancy_logits or None,
+            )
         return SemanticSegmenterOutput(**output_fields)

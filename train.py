@@ -18,11 +18,11 @@ from segformer_baseline.checkpoint import (
     preprocessing_from_checkpoint, restore_rng,
 )
 from segformer_baseline.config import (
-    DEFAULTS, SPECTRAL_REFINEMENT_MODES, TRAINING_LOSSES, add_pyramid_arguments, decoder_options,
+    DEFAULTS, MASK_ENCODINGS, SPECTRAL_REFINEMENT_MODES, TRAINING_LOSSES, add_pyramid_arguments, decoder_options,
     default_config, pyramid_strides, read_config, save_config, validate_config,
 )
 from segformer_baseline.contrastive import HardAlgaeContrastiveLoss
-from segformer_baseline.dataset import PairedTiffDataset, build_manifest, compute_train_stats
+from segformer_baseline.dataset import IGNORE_LABEL, PairedTiffDataset, build_manifest, compute_train_stats
 from segformer_baseline.engine import evaluate_model, train_epoch
 from segformer_baseline.input_scale import checkpoint_input_scale, input_scale_policy
 from segformer_baseline.model import (
@@ -53,6 +53,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--spectral-refinement", choices=SPECTRAL_REFINEMENT_MODES,
                         help="Override the YAML spectral refinement mode")
     parser.add_argument("--loss", choices=TRAINING_LOSSES, help="Override the YAML training loss")
+    parser.add_argument("--mask-encoding", choices=MASK_ENCODINGS,
+                        help="Use ignore255 for masks with background 0, target 1 and ignored pixels 255")
     parser.add_argument("--no-pretrained", dest="pretrained", action="store_false", default=None)
     add_pyramid_arguments(parser)
     return parser.parse_args()
@@ -172,9 +174,11 @@ def main() -> None:
         config["native_scale_selection"] and config["native_scale_weight"] > 0
     ) else ()
     train_set = PairedTiffDataset(root, "train", mean, std, channels, augment=True,
-                                 scale_radii=scale_radii, scale_strides=pyramid_strides(config)[:2])
-    val_set = PairedTiffDataset(root, "val", mean, std, channels)
-    logger.info("Dataset: %s train / %s validation images", len(train_set), len(val_set))
+                                 scale_radii=scale_radii, scale_strides=pyramid_strides(config)[:2],
+                                 mask_encoding=config["mask_encoding"])
+    val_set = PairedTiffDataset(root, "val", mean, std, channels, mask_encoding=config["mask_encoding"])
+    logger.info("Dataset: %s train / %s validation images | mask encoding: %s",
+                len(train_set), len(val_set), config["mask_encoding"])
     generators = {"train": torch.Generator().manual_seed(config["seed"]),
                   "val": torch.Generator().manual_seed(config["seed"] + 1)}
     common = {"batch_size": config["batch_size"], "num_workers": config["num_workers"],
@@ -232,7 +236,7 @@ def main() -> None:
                     1 - config["error_coarse_weight"], config["error_coarse_weight"],
                     config["error_risk_weight"], config["error_max_correction"], config["decoder_lr"])
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=config["epochs"])
-    criterion = nn.CrossEntropyLoss()
+    criterion = nn.CrossEntropyLoss(ignore_index=IGNORE_LABEL)
     lovasz_weight = config["lovasz_weight"] if config["loss"] == "cross_entropy_lovasz" else 0.0
     if lovasz_weight:
         logger.info("Foreground Lovasz weight %.3g; applied to final logits in addition to the CE objective", lovasz_weight)
@@ -268,7 +272,8 @@ def main() -> None:
                "input_scale": config["input_scale"], "input_scale_policy": input_scale_policy(config),
                "shared_scale": config["shared_scale"],
                "input_channels": list(channels), "input_bands": config["input_bands"],
-               "mean": mean.tolist(), "std": std.tolist(), "statistics_split": "train"})
+               "mean": mean.tolist(), "std": std.tolist(), "statistics_split": "train",
+               "mask_encoding": config["mask_encoding"]})
     write_json(output / "dataset_manifest.json", manifest)
     lock_name = f"requirements-lock-resume-{datetime.now():%Y%m%d-%H%M%S-%f}.txt" if checkpoint else "requirements-lock.txt"
     save_pip_freeze(output / lock_name)

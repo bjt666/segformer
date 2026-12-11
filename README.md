@@ -30,6 +30,21 @@ RUN_ROOT=outputs/gf16m_dense_s42 bash scripts/run_scale_occupancy.sh dense-unifo
 `pool-uniform`、`pool-adaptive` 可在标准 MiT 步长上单独比较池化。
 脚本按同一验证集马尾藻 IoU 选择每组权重，并写出各自的 `evaluation/val/metrics.json` 和 `occupancy_diagnostics.json`。
 
+## GF-1 256 平衡数据集
+
+可直接读取 `train/images`、`train/masks`、`val/images` 等目录，并保留同级的 `preview_rgb`。
+影像和掩膜仍按同名 TIFF 配对。原有 `images/train`、`masks/train` 布局也可使用。
+此数据集标签为 0（背景）、1（马尾藻）、255（忽略），训练时用 `--mask-encoding ignore255`。
+此设置随检查点保存，验证和测试自动排除 `255`；旧检查点沿用原掩膜规则。
+
+```bash
+DATA_ROOT=/root/datasets/dataset_256_balanced MASK_ENCODING=ignore255 \
+  RUN_ROOT=outputs/gf1_256_balanced_s42 \
+  bash scripts/run_scale_occupancy.sh baseline dense-uniform-c
+```
+
+`dense-uniform-c` 为密集 MiT、均匀占比传递和渐进解码器组合。此脚本训练后评估验证集；测试集用 `evaluate.py --split test` 单独评估。
+
 ## GF 16 m 的 A / B / C 四级特征实验
 
 使用 `configs/segformer_b0_pyramid.yaml`，统一原生 256 输入、NIR/R/G、ImageNet MiT-B0 和像素交叉熵。

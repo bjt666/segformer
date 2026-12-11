@@ -10,8 +10,11 @@ import json
 
 import torch
 
-from segformer_baseline.config import TRAINING_LOSSES, add_pyramid_arguments, default_config, read_config, validate_config
+from segformer_baseline.config import (
+    MASK_ENCODINGS, TRAINING_LOSSES, add_pyramid_arguments, default_config, read_config, validate_config,
+)
 from segformer_baseline.contrastive import HardAlgaeContrastiveLoss
+from segformer_baseline.dataset import IGNORE_LABEL
 from segformer_baseline.engine import training_losses
 from segformer_baseline.model import build_model, model_parameter_counts, optimizer_parameter_groups
 from segformer_baseline.input_scale import input_scale_policy, scaled_size
@@ -29,6 +32,7 @@ def main():
     parser.add_argument("--pretrained-model")
     parser.add_argument("--cnn-pretrained-model")
     parser.add_argument("--loss", choices=TRAINING_LOSSES)
+    parser.add_argument("--mask-encoding", choices=MASK_ENCODINGS)
     add_pyramid_arguments(parser)
     args = parser.parse_args()
     config = dict(default_config(), **read_config(args.config))
@@ -51,9 +55,12 @@ def main():
             masks.zero_()
             low, high = args.size // 4, 3 * args.size // 4
             masks[:, low:high, low:high] = 1
+        if config["mask_encoding"] == "ignore255":
+            masks[:, 0, 0] = IGNORE_LABEL
         contrastive = HardAlgaeContrastiveLoss(config) if config["loss"] == "cross_entropy_contrastive" else None
         lovasz_weight = config["lovasz_weight"] if config["loss"] == "cross_entropy_lovasz" else 0.0
-        losses = training_losses(model, images, masks, torch.nn.CrossEntropyLoss(),
+        criterion = torch.nn.CrossEntropyLoss(ignore_index=IGNORE_LABEL)
+        losses = training_losses(model, images, masks, criterion,
                                  contrastive=contrastive, contrastive_weight=config["contrastive_weight"],
                                  lovasz_weight=lovasz_weight)
         if contrastive is not None and losses["contrastive_loss"] is None:

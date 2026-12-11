@@ -135,13 +135,15 @@ class NativeScaleSelection(nn.Module):
         return tuple(refined), tuple(routing)
 
 
-def scale_targets(mask_numpy: np.ndarray, radii: Sequence[int], strides: Sequence[int] = (4, 8)
+def scale_targets(mask_numpy: np.ndarray, radii: Sequence[int], strides: Sequence[int] = (4, 8),
+                  *, ignore_label: int | None = None
                   ) -> tuple[np.ndarray, ...]:
     """Prepare soft scale supervision from complete 8-connected components.
 
     ``mask_numpy`` is a nonempty H,W binary mask; positive values (including
-    white=255) denote foreground. Components touching any image border are
-    excluded. Area A gives equivalent *radius* sqrt(A/pi), matching the radius
+    white=255) denote foreground unless specified as the ignore label.
+    Components touching the image border or an ignored pixel are excluded.
+    Area A gives equivalent *radius* sqrt(A/pi), matching the radius
     units of the branches (equivalent diameter would be twice this value).
 
     At each requested stride, components below that level's smallest valid
@@ -173,13 +175,21 @@ def scale_targets(mask_numpy: np.ndarray, radii: Sequence[int], strides: Sequenc
     except ImportError as error:
         raise ImportError("Scale target preparation requires scipy; install the project's requirements.") from error
 
-    labels, count = ndimage.label(mask > 0, structure=np.ones((3, 3), dtype=np.uint8))
+    neighbors = np.ones((3, 3), dtype=np.uint8)
+    foreground = mask > 0
+    ignored = None if ignore_label is None else mask == ignore_label
+    if ignored is not None:
+        foreground &= ~ignored
+    labels, count = ndimage.label(foreground, structure=neighbors)
     height, width = mask.shape
     areas = np.bincount(labels.ravel(), minlength=count + 1)
     complete = np.ones(count + 1, dtype=bool)
     complete[0] = False
     border_ids = np.unique(np.concatenate((labels[0], labels[-1], labels[:, 0], labels[:, -1])))
     complete[border_ids] = False
+    if ignored is not None and ignored.any():
+        adjoining_ignore = ndimage.binary_dilation(ignored, structure=neighbors)
+        complete[labels[adjoining_ignore]] = False
     component_radii = np.sqrt(areas.astype(np.float64) / np.pi)
     results = []
     for stride, centers in zip(strides, stage_radii):

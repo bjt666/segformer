@@ -9,6 +9,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from .config import validate_mask_encoding
+
 
 SCHEMA_VERSION = 2
 
@@ -72,6 +74,10 @@ def input_bands_from_checkpoint(checkpoint: dict) -> list[str]:
     ):
         raise ValueError("Checkpoint input_bands do not describe all selected channels.")
     return bands.copy()
+
+
+def mask_encoding_from_checkpoint(checkpoint: dict) -> str:
+    return validate_mask_encoding(checkpoint.get("config", {}).get("mask_encoding", "legacy"))
 
 
 def capture_rng(generators: dict[str, torch.Generator]) -> dict:

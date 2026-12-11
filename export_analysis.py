@@ -67,7 +67,7 @@ def package_analysis(run_dir: Path, output: Path | None = None) -> dict:
     prediction_hashes = {record["name"]: record["sha256"] for record in prediction["inputs"]}
     manifest = json.loads((run_dir / "dataset_manifest.json").read_text(encoding="utf-8"))
     validation_hashes = {Path(record["path"]).name: record["sha256"] for record in manifest["files"]
-                         if record["path"].startswith("images/val/")}
+                         if record["path"].startswith(("images/val/", "val/images/"))}
     if prediction_hashes != validation_hashes:
         raise ValueError("Predicted images do not match the training run's validation image hashes.")
     # This manifest is checked but not duplicated in the ZIP: its validation
@@ -77,7 +77,7 @@ def package_analysis(run_dir: Path, output: Path | None = None) -> dict:
         raise FileNotFoundError("Validation evaluation dataset_manifest.json is missing.")
     val_manifest = json.loads(val_manifest_path.read_text(encoding="utf-8"))
     validation_records = {record["path"]: record["sha256"] for record in manifest["files"]
-                          if record["path"].startswith(("images/val/", "masks/val/"))}
+                          if record["path"].startswith(("images/val/", "masks/val/", "val/images/", "val/masks/"))}
     if validation_records != {record["path"]: record["sha256"] for record in val_manifest["files"]}:
         raise ValueError("Validation evaluation images/masks differ from the training run's validation files.")
     paths.extend(probabilities)

@@ -12,7 +12,9 @@ import tifffile
 import torch
 from tqdm import tqdm
 
-from segformer_baseline.checkpoint import input_bands_from_checkpoint, load_checkpoint, preprocessing_from_checkpoint
+from segformer_baseline.checkpoint import (
+    input_bands_from_checkpoint, load_checkpoint, mask_encoding_from_checkpoint, preprocessing_from_checkpoint,
+)
 from segformer_baseline.dataset import file_sha256, image_files, normalize_image, read_image, read_mask
 from segformer_baseline.engine import resized_logits
 from segformer_baseline.error_diagnostics import ErrorDiagnostics
@@ -52,6 +54,7 @@ def main() -> None:
             raise FileNotFoundError(f"Missing ground-truth masks: {missing[:5]}")
     checkpoint = load_checkpoint(args.checkpoint)
     channels, mean, std = preprocessing_from_checkpoint(checkpoint)
+    mask_encoding = mask_encoding_from_checkpoint(checkpoint)
     device = resolve_device(args.device)
     run_dir = args.checkpoint.parent.parent if args.checkpoint.parent.name == "checkpoints" else args.checkpoint.parent
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
@@ -80,7 +83,7 @@ def main() -> None:
             logits = resized_logits(model, tensor, image.shape[:2])
         # Match evaluate.py exactly: argmax assigns class 0 on equal logits.
         prediction = logits.argmax(dim=1)[0].cpu().numpy().astype(np.uint8)
-        target = read_mask(args.mask_dir / path.name, image.shape[:2]) if args.mask_dir else None
+        target = read_mask(args.mask_dir / path.name, image.shape[:2], mask_encoding=mask_encoding) if args.mask_dir else None
         save_prediction_visuals(path, prediction, output, target=target)
         record = {"name": path.name, "sha256": file_sha256(path), "height": image.shape[0], "width": image.shape[1]}
         record["model_input_size"] = list(scaled_size(image.shape[:2], model_input_scale(model)))
@@ -127,7 +130,7 @@ def main() -> None:
               "inputs": input_records}
     if args.mask_dir:
         report.update({"metrics": metrics_from_confusion(confusion), "confusion_matrix": confusion.tolist(),
-                       "metric_policy": METRIC_POLICY})
+                       "metric_policy": METRIC_POLICY, "ground_truth_mask_encoding": mask_encoding})
         write_csv(output / "per_image_metrics.csv", per_image)
         if error_diagnostics is not None:
             write_json(output / "error_diagnostics.json", {

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from .dataset import IGNORE_LABEL
+
 
 METRIC_POLICY = (
     "Dataset metrics use the sum of pixel confusion matrices (rows=GT, columns=prediction). "
@@ -13,7 +15,10 @@ METRIC_POLICY = (
 
 
 def confusion_matrix(target: np.ndarray, prediction: np.ndarray) -> np.ndarray:
-    indices = target.reshape(-1).astype(np.int64) * 2 + prediction.reshape(-1).astype(np.int64)
+    target = target.reshape(-1)
+    prediction = prediction.reshape(-1)
+    valid = target != IGNORE_LABEL
+    indices = target[valid].astype(np.int64) * 2 + prediction[valid].astype(np.int64)
     return np.bincount(indices, minlength=4).reshape(2, 2).astype(np.int64)
 
 

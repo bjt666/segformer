@@ -15,12 +15,13 @@ from .input_scale import validate_input_scale
 
 SPECTRAL_REFINEMENT_MODES = ("off", "concat", "local")
 TRAINING_LOSSES = ("cross_entropy", "cross_entropy_contrastive", "cross_entropy_lovasz")
+MASK_ENCODINGS = ("legacy", "ignore255")
 PYRAMID_STRIDES = (4, 8, 16, 32)
 OCCUPANCY_GATE_CUES = ("features", "presence", "presence_occupancy")
 OCCUPANCY_POOLING = ("legacy", "uniform", "adaptive")
 
 DEFAULTS: dict[str, Any] = {
-    "data_root": "dataset", "output_dir": None, "epochs": 100,
+    "data_root": "dataset", "mask_encoding": "legacy", "output_dir": None, "epochs": 100,
     "batch_size": 8, "num_workers": 4, "seed": 42, "device": "cuda",
     "pretrained": True, "pretrained_model": "nvidia/mit-b0",
     "input_channels": [3, 2, 1], "input_bands": ["NIR", "R", "G"],
@@ -104,8 +105,15 @@ def pyramid_strides(config: dict[str, Any]) -> tuple[int, ...]:
     return tuple(stride // 2 for stride in PYRAMID_STRIDES) if config.get("dense_encoder") else PYRAMID_STRIDES
 
 
+def validate_mask_encoding(encoding: str) -> str:
+    if encoding not in MASK_ENCODINGS:
+        raise ValueError(f"mask_encoding must be one of {', '.join(MASK_ENCODINGS)}.")
+    return encoding
+
+
 def validate_config(config: dict[str, Any]) -> None:
     validate_input_scale(config["input_scale"])
+    validate_mask_encoding(config.get("mask_encoding", "legacy"))
     for key in ("dense_encoder", "native_scale_selection", "occupancy_transfer", "progressive_decoder"):
         if type(config[key]) is not bool:
             raise ValueError(f"{key} must be true or false.")

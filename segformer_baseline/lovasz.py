@@ -2,15 +2,19 @@
 
 import torch
 
+from .dataset import IGNORE_LABEL
+
 
 def foreground_lovasz_loss(logits: torch.Tensor, masks: torch.Tensor) -> torch.Tensor | None:
-    """Compute one Lovász term over all pixels in a batch with foreground."""
-    foreground = masks.flatten() == 1
+    """Compute one Lovász term over labeled pixels in a batch with foreground."""
+    labels = masks.flatten()
+    valid = labels != IGNORE_LABEL
+    foreground = labels[valid] == 1
     if not foreground.any():
         return None
 
     # The sigmoid of the two-logit margin is the foreground softmax probability.
-    probability = (logits[:, 1].float() - logits[:, 0].float()).sigmoid().flatten()
+    probability = (logits[:, 1].float() - logits[:, 0].float()).sigmoid().flatten()[valid]
     errors = torch.where(foreground, 1 - probability, probability)
     sorted_errors, order = errors.sort(descending=True, stable=True)
     sorted_foreground = foreground[order].to(dtype=sorted_errors.dtype)

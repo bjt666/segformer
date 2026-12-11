@@ -10,8 +10,10 @@ from pathlib import Path
 from torch import nn
 from torch.utils.data import DataLoader
 
-from segformer_baseline.checkpoint import input_bands_from_checkpoint, load_checkpoint, preprocessing_from_checkpoint
-from segformer_baseline.dataset import PairedTiffDataset, build_manifest, file_sha256
+from segformer_baseline.checkpoint import (
+    input_bands_from_checkpoint, load_checkpoint, mask_encoding_from_checkpoint, preprocessing_from_checkpoint,
+)
+from segformer_baseline.dataset import IGNORE_LABEL, PairedTiffDataset, build_manifest, file_sha256
 from segformer_baseline.engine import evaluate_model
 from segformer_baseline.input_scale import input_scale_policy, model_input_scale
 from segformer_baseline.metrics import METRIC_POLICY
@@ -38,6 +40,7 @@ def main() -> None:
         parser.error("batch-size/log-every must be positive; num-workers/visualization-samples must be nonnegative")
     checkpoint = load_checkpoint(args.checkpoint)
     channels, mean, std = preprocessing_from_checkpoint(checkpoint)
+    mask_encoding = mask_encoding_from_checkpoint(checkpoint)
     device = resolve_device(args.device)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     run_dir = args.checkpoint.parent.parent if args.checkpoint.parent.name == "checkpoints" else args.checkpoint.parent
@@ -45,18 +48,19 @@ def main() -> None:
     if output.exists() and any(path.name != "console.log" for path in output.iterdir()):
         raise FileExistsError(f"Evaluation output already contains files: {output}")
     logger = setup_logger(output / "evaluate.log")
-    dataset = PairedTiffDataset(args.data_root, args.split, mean, std, channels)
+    dataset = PairedTiffDataset(args.data_root, args.split, mean, std, channels, mask_encoding=mask_encoding)
     loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False,
                         num_workers=args.num_workers, pin_memory=device.type == "cuda")
     model = model_from_checkpoint(checkpoint).to(device)
-    result = evaluate_model(model, loader, device, nn.CrossEntropyLoss(),
+    criterion = nn.CrossEntropyLoss(ignore_index=IGNORE_LABEL)
+    result = evaluate_model(model, loader, device, criterion,
                             description=f"Evaluate {args.split}", log_every=args.log_every,
                             sample_limit=args.visualization_samples,
                             occupancy_diagnostics=args.occupancy_diagnostics)
     report = {"split": args.split, "num_images": result["num_images"],
               "checkpoint": str(args.checkpoint.resolve()), "checkpoint_sha256": file_sha256(args.checkpoint),
               "checkpoint_epoch": checkpoint.get("epoch"), "input_channels": list(channels),
-              "input_bands": input_bands_from_checkpoint(checkpoint),
+              "input_bands": input_bands_from_checkpoint(checkpoint), "ground_truth_mask_encoding": mask_encoding,
               "input_scale": model_input_scale(model), "input_scale_policy": input_scale_policy(model_architecture(model)),
               "architecture": model_architecture(model), "parameter_counts": model_parameter_counts(model),
               "loss": result["loss"], **result["metrics"],

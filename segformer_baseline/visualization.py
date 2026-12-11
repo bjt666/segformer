@@ -10,7 +10,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image, ImageDraw
 
-from .dataset import read_image
+from .dataset import IGNORE_LABEL, read_image
+
+
+IGNORED_RGB = (127, 127, 127)
 
 
 def false_color(image: np.ndarray) -> np.ndarray:
@@ -22,7 +25,9 @@ def false_color(image: np.ndarray) -> np.ndarray:
 
 
 def mask_rgb(mask: np.ndarray) -> np.ndarray:
-    return np.repeat((mask.astype(np.uint8) * 255)[..., None], 3, axis=2)
+    rgb = np.repeat((mask == 1)[..., None], 3, axis=2).astype(np.uint8) * 255
+    rgb[mask == IGNORE_LABEL] = IGNORED_RGB
+    return rgb
 
 
 def overlay_mask(rgb: np.ndarray, prediction: np.ndarray) -> np.ndarray:
@@ -33,11 +38,12 @@ def overlay_mask(rgb: np.ndarray, prediction: np.ndarray) -> np.ndarray:
 
 
 def error_rgb(target: np.ndarray, prediction: np.ndarray) -> np.ndarray:
-    target, prediction = target.astype(bool), prediction.astype(bool)
+    foreground, prediction = target == 1, prediction.astype(bool)
     rgb = np.zeros((*target.shape, 3), dtype=np.uint8)
-    rgb[target & prediction] = [0, 180, 0]
-    rgb[~target & prediction] = [255, 0, 0]
-    rgb[target & ~prediction] = [0, 100, 255]
+    rgb[foreground & prediction] = [0, 180, 0]
+    rgb[(target == 0) & prediction] = [255, 0, 0]
+    rgb[foreground & ~prediction] = [0, 100, 255]
+    rgb[target == IGNORE_LABEL] = IGNORED_RGB
     return rgb
 
 
@@ -69,6 +75,8 @@ def save_prediction_visuals(image_path: Path, prediction: np.ndarray, output_dir
         panels = [("False color (NIR,R,G)", rgb), ("Ground truth", mask_rgb(target)),
                   ("Prediction", mask_rgb(prediction)), ("Errors", error_rgb(target, prediction))]
         footer = "Errors: green=TP, red=FP, blue=FN, black=TN. Display stretch only."
+        if (target == IGNORE_LABEL).any():
+            footer = "Errors: green=TP, red=FP, blue=FN, black=TN, gray=ignored. Display stretch only."
     save_panel(output_dir / "comparisons" / filename, panels, footer)
 
 

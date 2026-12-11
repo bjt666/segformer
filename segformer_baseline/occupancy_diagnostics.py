@@ -12,6 +12,8 @@ import math
 
 import numpy as np
 
+from .dataset import IGNORE_LABEL
+
 
 def _ratio(numerator: int, denominator: int) -> float | None:
     return numerator / denominator if denominator else None
@@ -21,10 +23,9 @@ class OccupancyDiagnostics:
     """Accumulate sparse-target recall and empty-region false-positive rates.
 
     A native stride of 16 is the F3 reference grid for an unscaled MiT input.
-    Cells begin at the image's upper-left corner. For odd image dimensions,
-    occupancy divides by the number of actual pixels in a partial edge cell;
-    padding is never counted as background. All rates aggregate pixel counts,
-    rather than averaging per-cell or per-image scores.
+    Cells begin at the image's upper-left corner. Occupancy divides by the
+    number of labeled pixels in each cell, excluding ignored pixels and edge
+    padding. All rates aggregate pixel counts.
     """
 
     def __init__(self, stride: int = 16, occupancy_threshold: float = 0.25) -> None:
@@ -51,9 +52,9 @@ class OccupancyDiagnostics:
     def update(self, predicted: np.ndarray, target: np.ndarray) -> None:
         """Add one H,W prediction/target pair or a batch B,H,W of pairs.
 
-        Values greater than zero denote foreground, including white=255 masks.
-        Arrays must already have matching native pixel dimensions; logits and
-        probability maps must be converted to class predictions beforehand.
+        Targets are decoded masks, with 0 for background, 1 for foreground
+        and 255 for ignored pixels. Arrays must already have matching native
+        dimensions; convert predictions to class masks before passing them in.
         """
         predicted, target = np.asarray(predicted), np.asarray(target)
         if predicted.shape != target.shape or target.ndim not in (2, 3):
@@ -66,23 +67,26 @@ class OccupancyDiagnostics:
         if target.ndim == 2:
             predicted, target = predicted[None], target[None]
         for prediction, truth in zip(predicted, target):
-            prediction, truth = prediction > 0, truth > 0
+            valid = truth != IGNORE_LABEL
+            valid_pixels = int(valid.sum())
+            if valid_pixels == 0:
+                continue
+            foreground_mask = (truth > 0) & valid
+            prediction = prediction > 0
             height, width = truth.shape
             rows = (height + self.stride - 1) // self.stride
             columns = (width + self.stride - 1) // self.stride
-            row_lengths = np.minimum(self.stride, height - np.arange(rows) * self.stride)
-            column_lengths = np.minimum(self.stride, width - np.arange(columns) * self.stride)
-            areas = row_lengths[:, None] * column_lengths[None, :]
-            foreground = self._cell_sums(truth, rows, columns)
-            true_positive = self._cell_sums(truth & prediction, rows, columns)
-            false_positive = self._cell_sums(~truth & prediction, rows, columns)
+            areas = self._cell_sums(valid, rows, columns)
+            foreground = self._cell_sums(foreground_mask, rows, columns)
+            true_positive = self._cell_sums(foreground_mask & prediction, rows, columns)
+            false_positive = self._cell_sums(valid & ~foreground_mask & prediction, rows, columns)
             sparse = (foreground > 0) & (foreground <= self.occupancy_threshold * areas)
-            empty = foreground == 0
+            empty = (areas > 0) & (foreground == 0)
             total_fg = int(foreground.sum())
 
             self._images += 1
-            self._cells += rows * columns
-            self._pixels += height * width
+            self._cells += int((areas > 0).sum())
+            self._pixels += valid_pixels
             self._foreground_pixels += total_fg
             self._positive_cells += int((foreground > 0).sum())
             self._sparse_images += int(sparse.any())
@@ -95,7 +99,7 @@ class OccupancyDiagnostics:
             self._empty_fp += int(false_positive[empty].sum())
             if total_fg == 0:
                 self._background_images += 1
-                self._background_bg += height * width
+                self._background_bg += valid_pixels
                 self._background_fp += int(false_positive.sum())
 
     def report(self) -> dict:

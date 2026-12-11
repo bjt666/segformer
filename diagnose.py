@@ -21,8 +21,10 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from segformer_baseline.checkpoint import input_bands_from_checkpoint, load_checkpoint, preprocessing_from_checkpoint
-from segformer_baseline.dataset import PairedTiffDataset, build_manifest, file_sha256
+from segformer_baseline.checkpoint import (
+    input_bands_from_checkpoint, load_checkpoint, mask_encoding_from_checkpoint, preprocessing_from_checkpoint,
+)
+from segformer_baseline.dataset import IGNORE_LABEL, PairedTiffDataset, build_manifest, file_sha256
 from segformer_baseline.engine import resized_logits
 from segformer_baseline.metrics import METRIC_POLICY, confusion_matrix, metrics_from_confusion
 from segformer_baseline.model import model_architecture, model_from_checkpoint, model_parameter_counts
@@ -229,7 +231,8 @@ class RefinementObserver:
 class InterventionTotals:
     def __init__(self) -> None:
         self.confusion = np.zeros((2, 2), dtype=np.int64)
-        self.cross_entropy_sum = self.probability_difference_sum = self.union_probability_difference_sum = 0.0
+        self.cross_entropy_sum = self.cross_entropy_weight = 0.0
+        self.probability_difference_sum = self.union_probability_difference_sum = 0.0
         self.pixels = self.changed_pixels = self.union_pixels = self.union_changed_pixels = self.images = 0
 
     def update(self, logits: torch.Tensor, target: torch.Tensor, reference_probability: torch.Tensor,
@@ -239,13 +242,19 @@ class InterventionTotals:
         probability = logits.float().softmax(dim=1)[:, 1]
         prediction = logits.argmax(dim=1)
         difference = (probability - reference_probability).abs()
-        changed = prediction != reference_prediction
-        union = target.bool() | prediction.bool() | reference_prediction.bool()
-        # Match evaluate_model: batch-mean CE weighted by batch image count.
-        self.cross_entropy_sum += F.cross_entropy(logits.float(), target, reduction="mean").item() * target.shape[0]
-        self.probability_difference_sum += difference.double().sum().item()
+        valid = target != IGNORE_LABEL
+        changed = (prediction != reference_prediction) & valid
+        union = ((target == 1) | prediction.bool() | reference_prediction.bool()) & valid
+        valid_pixels = int(valid.sum().item())
+        if valid_pixels:
+            # Match evaluation, weighting by the number of fully labeled image equivalents.
+            weight = valid_pixels / target[0].numel()
+            loss = F.cross_entropy(logits.float(), target, ignore_index=IGNORE_LABEL)
+            self.cross_entropy_sum += loss.item() * weight
+            self.cross_entropy_weight += weight
+        self.probability_difference_sum += difference[valid].double().sum().item()
         self.union_probability_difference_sum += difference[union].double().sum().item()
-        self.pixels += target.numel()
+        self.pixels += valid_pixels
         self.changed_pixels += changed.sum().item()
         self.union_pixels += union.sum().item()
         self.union_changed_pixels += (changed & union).sum().item()
@@ -256,10 +265,12 @@ class InterventionTotals:
             matrix = confusion_matrix(targets[index], predictions[index])
             self.confusion += matrix
             count = int(union[index].sum().item())
+            valid_image = valid[index]
+            has_labels = bool(valid_image.any())
             rows.append({
                 "name": name, **metrics_from_confusion(matrix),
-                "foreground_probability_mad": difference[index].double().mean().item(),
-                "prediction_changed_fraction": changed[index].float().mean().item(),
+                "foreground_probability_mad": difference[index][valid_image].double().mean().item() if has_labels else None,
+                "prediction_changed_fraction": changed[index][valid_image].float().mean().item() if has_labels else None,
                 "foreground_union_pixels": count,
                 "foreground_union_probability_mad": difference[index][union[index]].double().mean().item() if count else None,
                 "foreground_union_changed_fraction": (changed[index] & union[index]).sum().item() / count if count else None,
@@ -269,11 +280,11 @@ class InterventionTotals:
     def report(self, mode: str) -> dict:
         return {
             "mode": mode, "num_images": self.images, "num_pixels": self.pixels,
-            "cross_entropy": self.cross_entropy_sum / self.images,
+            "cross_entropy": self.cross_entropy_sum / self.cross_entropy_weight if self.cross_entropy_weight else None,
             **metrics_from_confusion(self.confusion), "confusion_matrix": self.confusion.tolist(),
-            "foreground_probability_mad": self.probability_difference_sum / self.pixels,
+            "foreground_probability_mad": self.probability_difference_sum / self.pixels if self.pixels else None,
             "prediction_changed_pixels": self.changed_pixels,
-            "prediction_changed_fraction": self.changed_pixels / self.pixels,
+            "prediction_changed_fraction": self.changed_pixels / self.pixels if self.pixels else None,
             "foreground_union_pixels": self.union_pixels,
             "foreground_union_probability_mad": self.union_probability_difference_sum / self.union_pixels if self.union_pixels else None,
             "foreground_union_changed_fraction": self.union_changed_pixels / self.union_pixels if self.union_pixels else None,
@@ -295,6 +306,7 @@ def main() -> None:
         parser.error("batch-size/log-every must be positive; num-workers must be nonnegative")
 
     checkpoint = load_checkpoint(args.checkpoint)
+    mask_encoding = mask_encoding_from_checkpoint(checkpoint)
     channels, mean, std = preprocessing_from_checkpoint(checkpoint)
     device = resolve_device(args.device)
     model = model_from_checkpoint(checkpoint).to(device).eval()
@@ -309,7 +321,7 @@ def main() -> None:
     output = args.output_dir or run_dir / "diagnostics" / f"{args.split}-{stamp}"
     if output.exists() and (not output.is_dir() or any(output.iterdir())):
         raise FileExistsError(f"Diagnostic output must be a new or empty directory: {output}")
-    dataset = PairedTiffDataset(args.data_root, args.split, mean, std, channels, augment=False)
+    dataset = PairedTiffDataset(args.data_root, args.split, mean, std, channels, mask_encoding=mask_encoding)
     loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers,
                         pin_memory=device.type == "cuda")
     logger = setup_logger(output / "diagnose.log")
@@ -348,7 +360,10 @@ def main() -> None:
     interventions = [totals[mode].report(mode) for mode in modes]
     reference = interventions[0]
     for row in interventions:
-        row["delta_cross_entropy_vs_normal"] = row["cross_entropy"] - reference["cross_entropy"]
+        row["delta_cross_entropy_vs_normal"] = (
+            row["cross_entropy"] - reference["cross_entropy"]
+            if row["cross_entropy"] is not None and reference["cross_entropy"] is not None else None
+        )
         for key in RATE_METRICS:
             row[f"delta_{key}_pp_vs_normal"] = (
                 100.0 * (row[key] - reference[key]) if row[key] is not None and reference[key] is not None else None
@@ -366,16 +381,16 @@ def main() -> None:
         "input_channels": list(channels), "input_bands": input_bands_from_checkpoint(checkpoint),
         "normalization_mean": mean.tolist(), "normalization_std": std.tolist(),
         "dataset_fingerprint": manifest["fingerprint"], "dataset_manifest_file": "dataset_manifest.json",
-        "environment_file": "environment.json", "metric_policy": METRIC_POLICY,
+        "environment_file": "environment.json", "metric_policy": METRIC_POLICY, "mask_encoding": mask_encoding,
         "interventions": interventions, "stages": stage_reports,
         "diagnostic_policy": {
             "normal": "Unmodified forward pass of this trained checkpoint.",
             "no_residual": "At every selected refinement stage replace the output F' with its input F; encoder and trained original decoder are unchanged.",
             "uniform_gates": "For +A+B only, replace each selected stage output by F + mean(R_k), with K arbitrary; other trained parameters stay unchanged.",
             "comparison": "Every intervention is compared batch-by-batch with the natural forward pass of the SAME checkpoint in eval/inference mode, without augmentation or autocast.",
-            "cross_entropy": "Same aggregation as evaluate_model: batch-mean CE times batch image count, divided by total image count; no class weights.",
-            "probability_mad": "Mean absolute difference of foreground softmax probabilities, on the 0-to-1 probability scale.",
-            "foreground_union": "Pairwise union of GT foreground, normal predicted foreground, and this intervention's predicted foreground; empty union ratios are null.",
+            "cross_entropy": "Matches evaluation: batch-mean CE weighted by the fraction of fully labeled image equivalents; no class weights.",
+            "probability_mad": "Mean absolute difference of foreground softmax probabilities over labeled pixels, on the 0-to-1 probability scale.",
+            "foreground_union": "Union of GT foreground, normal predicted foreground, and this intervention's predicted foreground over labeled pixels; empty union ratios are null.",
             "rms": "Per image, over all channel and spatial elements. Ratios divide by the measured feature RMS; when that RMS is zero the ratio is null, excluded from summaries and counted as undefined. There is no automatic ineffective/effective threshold.",
             "stage_summary": "Unweighted mean/std/min/max and exact q05/q50/q95 of defined per-image statistics; std uses population normalization. Defined and undefined image counts are reported separately.",
             "gates": "Statistics describe sigmoid gates (independent across branches), not logits. Spatial std is computed within each image, then summarized across images.",
